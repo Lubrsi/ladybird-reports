@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     application::{SCREENSHOT_PLACEHOLDER, embed_screenshot, screenshot_attachment},
     domain::{
-        GithubLinkState, IssueId, IssueReportAction, IssueSearch, IssueState, ReleaseVersion,
-        ReportId,
+        GithubLinkState, GithubSyncSource, IssueId, IssueReportAction, IssueSearch, IssueState,
+        ReleaseVersion, ReportId,
     },
     error::{AppError, Result},
     infrastructure::database::{IssueRecord, IssueSummary, ReportDetails},
@@ -60,7 +60,7 @@ pub struct IssueTemplate {
     issue: IssueRecord,
     description_html: String,
     reports: Vec<ReportRow>,
-    potential_matches: Vec<ReportRow>,
+    potential_matches: Vec<PotentialMatchRow>,
     /// The release that fixed a resolved issue, when its potential matches are the reports from it or later.
     regressions_since: Option<ReleaseVersion>,
     /// How many reports saving the release that fixed the issue just linked to it.
@@ -72,6 +72,30 @@ pub struct IssueTemplate {
 #[derive(Deserialize)]
 pub struct IssueQuery {
     linked: Option<usize>,
+}
+
+pub struct PotentialMatchRow {
+    report: ReportRow,
+    /// Set for a possible regression that can reopen the issue.
+    regression: Option<RegressionProposal>,
+}
+
+/// What reopening an issue as a regression proposes for a report from `fixed_in` or later: a public GitHub comment, which
+/// the maintainer can change.
+pub struct RegressionProposal {
+    pub(super) fixed_in: ReleaseVersion,
+    pub(super) comment: String,
+}
+
+impl RegressionProposal {
+    pub(super) fn new(version: ReleaseVersion, fixed_in: ReleaseVersion) -> Self {
+        Self {
+            fixed_in,
+            comment: format!(
+                "A crash report from {version} matches this crash, which was fixed in {fixed_in}."
+            ),
+        }
+    }
 }
 
 /// Images that were uploaded to GitHub are shown through this service, which fetches them from GitHub: the storage
@@ -417,7 +441,8 @@ pub async fn show(
     let regressions_since = fixed_in.filter(|_| details.issue.state == IssueState::Resolved);
 
     // An open issue lists the reports in triage with its signature. A resolved one that says which release fixed it lists
-    // those from that release or later, as possible regressions.
+    // those from that release or later, as possible regressions, which can reopen it while its GitHub issue is there.
+    let reopenable = details.issue.github_state == GithubLinkState::Closed;
     let potential_matches =
         if details.issue.merged_into.is_none() && (is_open || regressions_since.is_some()) {
             state
@@ -425,13 +450,20 @@ pub async fn show(
                 .issue_signature_matches(issue_id)
                 .await?
                 .into_iter()
-                .filter(|report| {
-                    regressions_since.is_none_or(|fixed_in| {
-                        ReleaseVersion::parse(&report.client_version)
-                            .is_some_and(|version| version >= fixed_in)
+                .filter_map(|report| {
+                    let regression = match regressions_since {
+                        None => None,
+                        Some(fixed_in) => {
+                            let version = ReleaseVersion::parse(&report.client_version)
+                                .filter(|version| *version >= fixed_in)?;
+                            reopenable.then(|| RegressionProposal::new(version, fixed_in))
+                        }
+                    };
+                    Some(PotentialMatchRow {
+                        report: ReportRow::from(report),
+                        regression,
                     })
                 })
-                .map(ReportRow::from)
                 .collect()
         } else {
             Vec::new()
@@ -495,6 +527,114 @@ pub async fn set_fixed_in(
         Some(_) => format!("/issues/{issue_id}?linked={linked}"),
         None => format!("/issues/{issue_id}"),
     }))
+}
+
+/// GitHub's limit on the length of a comment.
+const MAXIMUM_COMMENT_CHARACTERS: usize = 65_536;
+
+#[derive(Deserialize)]
+pub struct RegressionForm {
+    csrf: String,
+    report_id: ReportId,
+    comment: String,
+}
+
+/// Reopens a resolved issue on GitHub, with the maintainer's comment, because one of its possible regressions is one.
+/// The release that fixed it is forgotten, since the fix didn't hold, and the report is linked to the reopened issue.
+pub async fn reopen_as_regression(
+    State(state): State<AdminState>,
+    Extension(session): Extension<Session>,
+    Path(issue_id): Path<IssueId>,
+    Form(form): Form<RegressionForm>,
+) -> Result<Redirect> {
+    session.verify_csrf(&form.csrf)?;
+    let comment = form.comment.trim();
+    if comment.chars().count() > MAXIMUM_COMMENT_CHARACTERS {
+        return Err(AppError::InvalidRequest("The comment is too long"));
+    }
+
+    let issue = state
+        .database
+        .find_issue(issue_id)
+        .await?
+        .ok_or(AppError::NotFound("Issue not found"))?;
+    let fixed_in = issue
+        .fixed_in_version
+        .as_deref()
+        .and_then(ReleaseVersion::parse)
+        .filter(|_| {
+            issue.state == IssueState::Resolved
+                && issue.merged_into.is_none()
+                && issue.github_state == GithubLinkState::Closed
+        })
+        .ok_or(AppError::Conflict(
+            "Only a resolved issue that says which release fixed it can be reopened as a regression",
+        ))?;
+
+    let report = state
+        .database
+        .report_details(form.report_id)
+        .await?
+        .ok_or(AppError::NotFound("Report not found"))?
+        .report;
+    let from_a_fixed_release =
+        ReleaseVersion::parse(&report.client_version).is_some_and(|version| version >= fixed_in);
+    let matches_the_issue = report.issue_id.is_none()
+        && state
+            .database
+            .potential_issue_matches(form.report_id)
+            .await?
+            .iter()
+            .any(|candidate| candidate.id == issue_id);
+    if !from_a_fixed_release || !matches_the_issue {
+        return Err(AppError::Conflict(
+            "The report is not a possible regression of this issue",
+        ));
+    }
+
+    let access_token = session.github_access_token(&state)?;
+    let github_issue = state
+        .github
+        .reopen_issue(&access_token, &issue.github_repository, issue.github_number)
+        .await?;
+    if !comment.is_empty() {
+        state
+            .github
+            .comment_on_issue(
+                &access_token,
+                &issue.github_repository,
+                issue.github_number,
+                comment,
+            )
+            .await?;
+    }
+
+    state
+        .database
+        .sync_github_issue(
+            &issue.github_repository,
+            &github_issue,
+            Some(session.github_id),
+            GithubSyncSource::Regression,
+        )
+        .await?;
+    state
+        .database
+        .set_issue_fixed_in_version(issue_id, None, session.github_id)
+        .await?;
+    state
+        .database
+        .assign_report_to_issue(form.report_id, issue_id, session.github_id)
+        .await?;
+
+    tracing::info!(
+        event = "issue.reopen_as_regression",
+        %issue_id,
+        report_id = %form.report_id,
+        commented = !comment.is_empty(),
+        actor = session.login,
+    );
+    Ok(Redirect::to(&format!("/issues/{issue_id}")))
 }
 
 pub async fn unlink_report(

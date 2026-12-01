@@ -213,6 +213,8 @@ pub struct IssueSummary {
 pub struct PotentialIssueMatch {
     pub id: IssueId,
     pub title: String,
+    pub state: IssueState,
+    pub github_number: i64,
     pub github_state: GithubLinkState,
     pub fixed_in_version: Option<String>,
 }

@@ -43,6 +43,11 @@ linked as they arrive. Reports from the named release or later, which may be reg
 lists them under **Possible regressions**, and their own pages suggest the issue with a **Possible regression** badge.
 Reports from builds that aren't releases, such as `0.1.0`, are never linked this way. Clearing the box links nothing.
 
+A possible regression isn't linked to its resolved issue, which would resolve it. **Reopen as regression…** asks first,
+then reopens the GitHub issue as you, with a public comment that you can change or leave empty, clears **Fixed in**, and
+links the report, which the reopened issue confirms. Other reports of the issue are confirmed again too, as when it's
+reopened on GitHub. A possible regression that is a different crash with the same signature can get an issue of its own.
+
 Report actions can confirm a report, return an unlinked report to triage, or reject a report with a confirmation dialog.
 The dialog takes an optional reason of up to 500 characters, which the audit log records with the rejection and the
 report’s activity list shows in full. Rejected reports remain available through `state:rejected`; retention still

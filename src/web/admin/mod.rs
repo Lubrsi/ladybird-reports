@@ -97,6 +97,10 @@ pub fn router(state: AdminState) -> Router {
             post(handlers::issues::set_fixed_in),
         )
         .route(
+            "/issues/{id}/regressions",
+            post(handlers::issues::reopen_as_regression),
+        )
+        .route(
             "/issues/{id}/reports/{report_id}/unlink",
             post(handlers::issues::unlink_report),
         )

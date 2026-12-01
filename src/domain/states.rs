@@ -117,6 +117,7 @@ text_enum! {
     pub enum GithubSyncSource {
         Webhook => "webhook",
         Assignment => "assignment",
+        Regression => "regression",
     }
 }
 

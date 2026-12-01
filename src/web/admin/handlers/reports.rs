@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     application::{IssueProposal, propose_issue, title_for_report},
     domain::{
-        AttachmentId, FieldKind, GithubLinkState, IssueId, ParsedStackTrace, PlatformFeatureRow,
-        ReleaseVersion, ReportFix, ReportFixKind, ReportId, ReportKind, ReportSearch, ReportState,
-        ReportStateAction, filter_expression, is_commit_id, parse_stack_trace,
-        platform_feature_rows, stack_fingerprint,
+        AttachmentId, FieldKind, GithubLinkState, IssueId, IssueState, ParsedStackTrace,
+        PlatformFeatureRow, ReleaseVersion, ReportFix, ReportFixKind, ReportId, ReportKind,
+        ReportSearch, ReportState, ReportStateAction, filter_expression, is_commit_id,
+        parse_stack_trace, platform_feature_rows, stack_fingerprint,
     },
     error::{AppError, Result},
     infrastructure::{
@@ -31,6 +31,7 @@ use super::super::{
     session::Session,
     templates::{HistoryEvent, Timestamp, display_timestamp},
 };
+use super::issues::RegressionProposal;
 
 #[derive(Deserialize)]
 pub struct ReportFilters {
@@ -133,10 +134,13 @@ pub struct EntitySearchOption {
 pub struct PotentialIssueView {
     id: IssueId,
     title: String,
+    github_number: i64,
     github_state: GithubLinkState,
     /// For an issue that says which release fixed it, that release and this report's.
     fix_note: Option<String>,
     possible_regression: bool,
+    /// Set for a possible regression of a resolved issue that it can reopen.
+    regression: Option<RegressionProposal>,
 }
 
 impl PotentialIssueView {
@@ -149,16 +153,22 @@ impl PotentialIssueView {
             Some(version) => format!("Fixed in {fixed_in}; this report is from {version}"),
             None => format!("Fixed in {fixed_in}"),
         });
-        let possible_regression = fixed_in
+        let regressed = fixed_in
             .zip(report_version)
-            .is_some_and(|(fixed_in, version)| version >= fixed_in);
+            .filter(|(fixed_in, version)| version >= fixed_in);
+        let reopenable =
+            issue.state == IssueState::Resolved && issue.github_state == GithubLinkState::Closed;
 
         Self {
             id: issue.id,
             title: issue.title,
+            github_number: issue.github_number,
             github_state: issue.github_state,
             fix_note,
-            possible_regression,
+            possible_regression: regressed.is_some(),
+            regression: regressed
+                .filter(|_| reopenable)
+                .map(|(fixed_in, version)| RegressionProposal::new(version, fixed_in)),
         }
     }
 }

@@ -26,7 +26,8 @@ impl AdminDatabase {
         report_id: ReportId,
     ) -> Result<Vec<PotentialIssueMatch>> {
         sqlx::query_as(
-            "SELECT issues.id, issues.title, issues.github_state, issues.fixed_in_version
+            "SELECT issues.id, issues.title, issues.state, issues.github_number, issues.github_state,
+                    issues.fixed_in_version
              FROM report_stack_signatures AS source
              JOIN reports AS incoming ON incoming.id = source.report_id
              JOIN report_stack_signatures AS linked

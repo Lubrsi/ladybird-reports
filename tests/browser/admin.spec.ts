@@ -1793,6 +1793,22 @@ test.describe("authenticated management UI", () => {
     const regressions = page.getByRole("region", { name: "Possible regressions" });
     await expect(regressions.getByText("FixedOS · arm64 · 2026.48.2")).toBeVisible();
     await expect(regressions.getByText("FixedOS · arm64 · 2026.47.7")).toHaveCount(0);
+    // Linking a possible regression would resolve it, so it can only reopen the issue.
+    const reopen = regressions.getByRole("button", { name: "Reopen as regression…" });
+    await expect(reopen).toBeVisible();
+    await expect(regressions.getByRole("button", { name: /Link report/ })).toHaveCount(0);
+    // The button fits in its card, and opens its confirmation, not the report of its row.
+    const card = (await regressions.boundingBox())!;
+    const button = (await reopen.boundingBox())!;
+    expect(button.x + button.width).toBeLessThanOrEqual(card.x + card.width);
+    await reopen.click();
+    const rowConfirmation = page.getByRole("dialog", { name: "Reopen issue #5000 as a regression?" });
+    await expect(rowConfirmation).toBeVisible();
+    // Its text isn't aligned like the action cell it is placed in.
+    await expect(rowConfirmation.getByRole("heading")).toHaveCSS("text-align", "start");
+    await rowConfirmation.getByRole("button", { name: "Cancel" }).click();
+    await expect(rowConfirmation).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Fixed in a nightly" })).toBeVisible();
 
     // The report from a release with the fix suggests the issue as a possible regression.
     const regressionPath = await regressions.locator(".report-title-link").first().getAttribute("href");
@@ -1804,6 +1820,27 @@ test.describe("authenticated management UI", () => {
     await expect(suggestion).toContainText("Possible regression");
     await expect(suggestion).toContainText("Fixed in 2026.48.1; this report is from 2026.48.2");
     await expect(suggestion).not.toContainText("GitHub link needs attention");
+
+    // Reopening the issue as a regression asks first, with the public comment it is going to post.
+    await suggestion.getByRole("button", { name: "Reopen as regression…" }).click();
+    const confirmation = page.getByRole("dialog", { name: "Reopen issue #5000 as a regression?" });
+    await expect(confirmation).toBeVisible();
+    await expect(confirmation).toContainText("Fixed in 2026.48.1 is cleared");
+    const comment = confirmation.getByLabel("Comment");
+    await expect(comment).toHaveValue(
+      "A crash report from 2026.48.2 matches this crash, which was fixed in 2026.48.1.",
+    );
+    await comment.fill("This crash is back in 2026.48.2.");
+    await confirmation.getByRole("button", { name: "Reopen issue" }).click();
+
+    await expect(page).toHaveURL(/\/issues\/[0-9a-f-]+$/);
+    await expect(page.getByText("Unresolved", { exact: true })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Fixed in" }).getByLabel("Earliest release with the fix"))
+      .toHaveValue("");
+    await expect(page.getByRole("region", { name: "Assigned reports" }).getByText("FixedOS · arm64 · 2026.48.2"))
+      .toBeVisible();
+    expect(await (await page.request.get(`${fakeGithub}/test/latest-comment`)).json())
+      .toEqual({ number: 5000, body: "This crash is back in 2026.48.2." });
   });
 
   test("applies an action to every selected report at once", async ({ page }) => {
