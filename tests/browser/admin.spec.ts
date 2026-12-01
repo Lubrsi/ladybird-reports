@@ -1790,6 +1790,20 @@ test.describe("authenticated management UI", () => {
     const assigned = page.getByRole("region", { name: "Assigned reports" });
     await expect(assigned.getByText("FixedOS · arm64 · 2026.47.7")).toBeVisible();
     await expect(assigned.getByText("FixedOS · arm64 · 2026.48.2")).toHaveCount(0);
+    const regressions = page.getByRole("region", { name: "Possible regressions" });
+    await expect(regressions.getByText("FixedOS · arm64 · 2026.48.2")).toBeVisible();
+    await expect(regressions.getByText("FixedOS · arm64 · 2026.47.7")).toHaveCount(0);
+
+    // The report from a release with the fix suggests the issue as a possible regression.
+    const regressionPath = await regressions.locator(".report-title-link").first().getAttribute("href");
+    await page.goto(regressionPath!);
+    await page.getByRole("button", { name: "Add or create issue" }).click();
+    const suggestion = page.getByRole("dialog", { name: "Add report to an issue" })
+      .locator(".issue-suggestion")
+      .filter({ hasText: "Fixed in a nightly" });
+    await expect(suggestion).toContainText("Possible regression");
+    await expect(suggestion).toContainText("Fixed in 2026.48.1; this report is from 2026.48.2");
+    await expect(suggestion).not.toContainText("GitHub link needs attention");
   });
 
   test("applies an action to every selected report at once", async ({ page }) => {

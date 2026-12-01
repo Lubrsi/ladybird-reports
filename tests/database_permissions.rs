@@ -2824,6 +2824,22 @@ async fn check_fixed_in_version_matching(pool: &sqlx::PgPool, database: &AdminDa
     .expect("check the alert of a linked report");
     assert!(!alert_queued);
 
+    // A possible regression is suggested on both sides.
+    let suggested = database
+        .potential_issue_matches(regression)
+        .await
+        .expect("find issues for a possible regression");
+    assert!(suggested.iter().any(|issue| {
+        issue.id == fixed_issue && issue.fixed_in_version.as_deref() == Some("2026.48.1")
+    }));
+    let matches = database
+        .issue_signature_matches(fixed_issue)
+        .await
+        .expect("find reports in triage with the issue's signature");
+    for report in [waiting_newer, regression] {
+        assert!(matches.iter().any(|candidate| candidate.id == report));
+    }
+
     // Forgetting the release links nothing.
     assert_eq!(
         database

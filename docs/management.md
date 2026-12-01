@@ -39,8 +39,9 @@ actor. Resolved reports are not in the default list; `state:resolved` finds them
 A resolved issue takes no reports automatically, unless its **Fixed in** box names the earliest Ladybird release with the
 fix, such as `2026.48.1`, after which every later release has it too. Saving a release links the crash reports in triage
 with the issue's signature that come from older releases, which resolves them. Later reports from older releases are
-linked as they arrive. Reports from the named release or later, which may be regressions, stay in triage. Reports from
-builds that aren't releases, such as `0.1.0`, are never linked this way. Clearing the box links nothing.
+linked as they arrive. Reports from the named release or later, which may be regressions, stay in triage: The issue page
+lists them under **Possible regressions**, and their own pages suggest the issue with a **Possible regression** badge.
+Reports from builds that aren't releases, such as `0.1.0`, are never linked this way. Clearing the box links nothing.
 
 Report actions can confirm a report, return an unlinked report to triage, or reject a report with a confirmation dialog.
 The dialog takes an optional reason of up to 500 characters, which the audit log records with the rejection and the

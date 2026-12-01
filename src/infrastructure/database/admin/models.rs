@@ -214,6 +214,7 @@ pub struct PotentialIssueMatch {
     pub id: IssueId,
     pub title: String,
     pub github_state: GithubLinkState,
+    pub fixed_in_version: Option<String>,
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]

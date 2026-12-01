@@ -61,6 +61,8 @@ pub struct IssueTemplate {
     description_html: String,
     reports: Vec<ReportRow>,
     potential_matches: Vec<ReportRow>,
+    /// The release that fixed a resolved issue, when its potential matches are the reports from it or later.
+    regressions_since: Option<ReleaseVersion>,
     /// How many reports saving the release that fixed the issue just linked to it.
     linked_reports: Option<usize>,
     events: Vec<HistoryEvent>,
@@ -406,20 +408,34 @@ pub async fn show(
         .await?
         .ok_or_else(|| AppError::NotFound("Issue not found"))?;
 
-    let potential_matches = if details.issue.state.is_open()
-        && details.issue.merged_into.is_none()
-        && details.issue.resolved_at.is_none()
-    {
-        state
-            .database
-            .issue_signature_matches(issue_id)
-            .await?
-            .into_iter()
-            .map(ReportRow::from)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let fixed_in = details
+        .issue
+        .fixed_in_version
+        .as_deref()
+        .and_then(ReleaseVersion::parse);
+    let is_open = details.issue.state.is_open() && details.issue.resolved_at.is_none();
+    let regressions_since = fixed_in.filter(|_| details.issue.state == IssueState::Resolved);
+
+    // An open issue lists the reports in triage with its signature. A resolved one that says which release fixed it lists
+    // those from that release or later, as possible regressions.
+    let potential_matches =
+        if details.issue.merged_into.is_none() && (is_open || regressions_since.is_some()) {
+            state
+                .database
+                .issue_signature_matches(issue_id)
+                .await?
+                .into_iter()
+                .filter(|report| {
+                    regressions_since.is_none_or(|fixed_in| {
+                        ReleaseVersion::parse(&report.client_version)
+                            .is_some_and(|version| version >= fixed_in)
+                    })
+                })
+                .map(ReportRow::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let description_html = render_issue_description(&details.issue.description);
 
@@ -434,6 +450,7 @@ pub async fn show(
         description_html,
         reports,
         potential_matches,
+        regressions_since,
         linked_reports: query.linked,
         events,
         github_field_warning,

@@ -26,7 +26,7 @@ impl AdminDatabase {
         report_id: ReportId,
     ) -> Result<Vec<PotentialIssueMatch>> {
         sqlx::query_as(
-            "SELECT issues.id, issues.title, issues.github_state
+            "SELECT issues.id, issues.title, issues.github_state, issues.fixed_in_version
              FROM report_stack_signatures AS source
              JOIN reports AS incoming ON incoming.id = source.report_id
              JOIN report_stack_signatures AS linked
@@ -43,8 +43,8 @@ impl AdminDatabase {
                 AND incoming.storage_state = 'ready'
                 AND linked_report.storage_state = 'ready'
                 AND issues.merged_into IS NULL
-                AND issues.state IN ('unresolved', 'needs_attention')
-                AND issues.resolved_at IS NULL
+                AND ((issues.state IN ('unresolved', 'needs_attention') AND issues.resolved_at IS NULL)
+                    OR (issues.state = 'resolved' AND issues.fixed_in_version IS NOT NULL))
              GROUP BY issues.id
              ORDER BY count(DISTINCT linked_report.id) DESC, issues.updated_at DESC
              LIMIT 5",

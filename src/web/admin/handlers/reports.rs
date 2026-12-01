@@ -11,7 +11,7 @@ use crate::{
     application::{IssueProposal, propose_issue, title_for_report},
     domain::{
         AttachmentId, FieldKind, GithubLinkState, IssueId, ParsedStackTrace, PlatformFeatureRow,
-        ReportFix, ReportFixKind, ReportId, ReportKind, ReportSearch, ReportState,
+        ReleaseVersion, ReportFix, ReportFixKind, ReportId, ReportKind, ReportSearch, ReportState,
         ReportStateAction, filter_expression, is_commit_id, parse_stack_trace,
         platform_feature_rows, stack_fingerprint,
     },
@@ -129,6 +129,40 @@ pub struct EntitySearchOption {
     pub(super) group: Option<&'static str>,
 }
 
+/// An issue whose reports share this report's stack signature.
+pub struct PotentialIssueView {
+    id: IssueId,
+    title: String,
+    github_state: GithubLinkState,
+    /// For an issue that says which release fixed it, that release and this report's.
+    fix_note: Option<String>,
+    possible_regression: bool,
+}
+
+impl PotentialIssueView {
+    fn new(issue: PotentialIssueMatch, report_version: Option<ReleaseVersion>) -> Self {
+        let fixed_in = issue
+            .fixed_in_version
+            .as_deref()
+            .and_then(ReleaseVersion::parse);
+        let fix_note = fixed_in.map(|fixed_in| match report_version {
+            Some(version) => format!("Fixed in {fixed_in}; this report is from {version}"),
+            None => format!("Fixed in {fixed_in}"),
+        });
+        let possible_regression = fixed_in
+            .zip(report_version)
+            .is_some_and(|(fixed_in, version)| version >= fixed_in);
+
+        Self {
+            id: issue.id,
+            title: issue.title,
+            github_state: issue.github_state,
+            fix_note,
+            possible_regression,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "reports/show.html")]
 pub struct ReportTemplate {
@@ -136,7 +170,7 @@ pub struct ReportTemplate {
     asset_version: &'static str,
     report: ReportView,
     linked_issue: Option<IssueRecord>,
-    potential_issues: Vec<PotentialIssueMatch>,
+    potential_issues: Vec<PotentialIssueView>,
     issue_proposal: IssueProposal,
     known_groups: Vec<FieldGroup>,
     unknown_groups: Vec<FieldGroup>,
@@ -468,7 +502,14 @@ pub async fn show(
         .await?
         .ok_or_else(|| AppError::NotFound("Report not found"))?;
     let potential_issues = if details.report.issue_id.is_none() {
-        state.database.potential_issue_matches(report_id).await?
+        let version = ReleaseVersion::parse(&details.report.client_version);
+        state
+            .database
+            .potential_issue_matches(report_id)
+            .await?
+            .into_iter()
+            .map(|issue| PotentialIssueView::new(issue, version))
+            .collect()
     } else {
         Vec::new()
     };
