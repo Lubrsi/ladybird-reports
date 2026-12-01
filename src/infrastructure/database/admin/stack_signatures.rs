@@ -4,8 +4,8 @@ use sqlx::postgres::PgListener;
 
 use crate::{
     domain::{
-        AuditAction, IssueId, ReportId, ReportKind, ReportState, STACK_SIGNATURE_VERSION,
-        parse_stack_trace, stack_fingerprint,
+        AuditAction, IssueId, ReleaseVersion, ReportId, ReportKind, ReportState,
+        STACK_SIGNATURE_VERSION, SignatureMatch, parse_stack_trace, stack_fingerprint,
     },
     error::Result,
     infrastructure::database::AdminDatabase,
@@ -138,7 +138,8 @@ impl AdminDatabase {
         limit: i64,
     ) -> Result<Vec<PendingStackTrace>> {
         sqlx::query_as(
-            "SELECT reports.id AS report_id, reports.kind, reports.auto_match_eligible,
+            "SELECT reports.id AS report_id, reports.kind, reports.client_version,
+                    reports.auto_match_eligible,
                     traces.text,
                     signal.value #>> '{}' AS signal,
                     process.value #>> '{}' AS process,
@@ -237,7 +238,7 @@ impl AdminDatabase {
         trace: &PendingStackTrace,
         fingerprint: &str,
     ) -> Result<()> {
-        let issues: Vec<IssueId> = sqlx::query_scalar(
+        let open: Vec<IssueId> = sqlx::query_scalar(
             "SELECT DISTINCT issues.id
              FROM report_stack_signatures AS signatures
              JOIN reports ON reports.id = signatures.report_id
@@ -261,76 +262,65 @@ impl AdminDatabase {
         .fetch_all(&mut **transaction)
         .await?;
 
-        if issues.len() == 1 {
-            let issue_id = issues[0];
-            let previous_state: Option<ReportState> =
-                sqlx::query_scalar("SELECT state FROM reports WHERE id = $1 FOR UPDATE")
-                    .bind(trace.report_id)
-                    .fetch_optional(&mut **transaction)
-                    .await?;
-            let assigned = sqlx::query(
-                "UPDATE reports
-                 SET issue_id = $2, state = 'confirmed',
-                     updated_at = now()
-                 WHERE id = $1
-                    AND issue_id IS NULL
-                    AND state <> 'rejected'
-                    AND storage_state = 'ready'",
+        if open.len() > 1 {
+            tracing::warn!(
+                event = "stack_index.ambiguous_issue_match",
+                report_id = %trace.report_id,
+                signature = fingerprint,
+            );
+            return Ok(());
+        }
+
+        // A resolved issue only takes reports from releases older than its fix, so it has to say which release that is.
+        let fixed: Vec<(IssueId, ReleaseVersion)> = if open.is_empty() {
+            let resolved: Vec<(IssueId, String)> = sqlx::query_as(
+                "SELECT DISTINCT issues.id, issues.fixed_in_version
+                 FROM report_stack_signatures AS signatures
+                 JOIN reports ON reports.id = signatures.report_id
+                 JOIN issues ON issues.id = reports.issue_id
+                 WHERE signatures.report_id <> $1
+                    AND signatures.algorithm_version = $2
+                    AND signatures.fingerprint = $3
+                    AND reports.kind = $4
+                    AND reports.storage_state = 'ready'
+                    AND reports.state IN ('confirmed', 'resolved')
+                    AND issues.state = 'resolved'
+                    AND issues.merged_into IS NULL
+                    AND issues.fixed_in_version IS NOT NULL
+                 LIMIT 2",
             )
             .bind(trace.report_id)
-            .bind(issue_id)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected()
-                == 1;
+            .bind(STACK_SIGNATURE_VERSION)
+            .bind(fingerprint)
+            .bind(trace.kind)
+            .fetch_all(&mut **transaction)
+            .await?;
+            resolved
+                .into_iter()
+                .filter_map(|(issue_id, version)| {
+                    Some((issue_id, ReleaseVersion::parse(&version)?))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-            if assigned {
-                insert_audit_event(
-                    &mut **transaction,
-                    None,
-                    AuditAction::ReportUpdateIssue,
-                    Some(trace.report_id.0),
-                    serde_json::json!({
-                        "from": null,
-                        "to": issue_id,
-                        "source": "stack_signature",
-                        "signature": fingerprint,
-                    }),
-                )
-                .await?;
-
-                if let Some(previous_state) =
-                    previous_state.filter(|state| *state != ReportState::Confirmed)
-                {
-                    insert_audit_event(
-                        &mut **transaction,
-                        None,
-                        AuditAction::ReportUpdateState,
-                        Some(trace.report_id.0),
-                        serde_json::json!({
-                            "from": previous_state,
-                            "to": ReportState::Confirmed,
-                            "source": "stack_signature",
-                        }),
-                    )
-                    .await?;
-                }
+        let linked = match SignatureMatch::of(&open, &fixed, &trace.client_version) {
+            SignatureMatch::Open(issue_id) => Some((issue_id, ReportState::Confirmed, None)),
+            SignatureMatch::Fixed(issue_id) => {
+                Some((issue_id, ReportState::Resolved, Some(fixed[0].1)))
             }
+            SignatureMatch::PossibleRegression(_) | SignatureMatch::None => None,
+        };
+        if let Some((issue_id, state, fixed_in)) = linked {
+            self.link_matched_report(transaction, trace, fingerprint, issue_id, state, fixed_in)
+                .await?;
 
             // A signature already associated with an issue needs no Discord alert.
             sqlx::query("DELETE FROM discord_report_notifications WHERE report_id = $1")
                 .bind(trace.report_id)
                 .execute(&mut **transaction)
                 .await?;
-            return Ok(());
-        }
-
-        if issues.len() > 1 {
-            tracing::warn!(
-                event = "stack_index.ambiguous_issue_match",
-                report_id = %trace.report_id,
-                signature = fingerprint,
-            );
             return Ok(());
         }
 
@@ -368,12 +358,85 @@ impl AdminDatabase {
 
         Ok(())
     }
+
+    /// Links a report that matched an issue by its signature, and gives it `state`: confirmed for an open issue, or
+    /// resolved for a resolved one whose fix its release predates.
+    async fn link_matched_report(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        trace: &PendingStackTrace,
+        fingerprint: &str,
+        issue_id: IssueId,
+        state: ReportState,
+        fixed_in: Option<ReleaseVersion>,
+    ) -> Result<()> {
+        let previous_state: Option<ReportState> =
+            sqlx::query_scalar("SELECT state FROM reports WHERE id = $1 FOR UPDATE")
+                .bind(trace.report_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+        let assigned = sqlx::query(
+            "UPDATE reports
+             SET issue_id = $2, state = $3,
+                 updated_at = now()
+             WHERE id = $1
+                AND issue_id IS NULL
+                AND state <> 'rejected'
+                AND storage_state = 'ready'",
+        )
+        .bind(trace.report_id)
+        .bind(issue_id)
+        .bind(state)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected()
+            == 1;
+
+        if !assigned {
+            return Ok(());
+        }
+
+        let mut details = serde_json::json!({
+            "from": null,
+            "to": issue_id,
+            "source": "stack_signature",
+            "signature": fingerprint,
+        });
+        if let Some(fixed_in) = fixed_in {
+            details["fixed_in"] = fixed_in.to_string().into();
+        }
+        insert_audit_event(
+            &mut **transaction,
+            None,
+            AuditAction::ReportUpdateIssue,
+            Some(trace.report_id.0),
+            details,
+        )
+        .await?;
+
+        if let Some(previous_state) = previous_state.filter(|previous| *previous != state) {
+            insert_audit_event(
+                &mut **transaction,
+                None,
+                AuditAction::ReportUpdateState,
+                Some(trace.report_id.0),
+                serde_json::json!({
+                    "from": previous_state,
+                    "to": state,
+                    "source": "stack_signature",
+                }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(sqlx::FromRow)]
 struct PendingStackTrace {
     report_id: ReportId,
     kind: ReportKind,
+    client_version: String,
     text: String,
     signal: Option<String>,
     process: Option<String>,

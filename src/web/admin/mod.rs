@@ -93,6 +93,10 @@ pub fn router(state: AdminState) -> Router {
         .route("/issues/{id}", get(handlers::issues::show))
         .route("/issues/{id}/reject", post(handlers::issues::reject))
         .route(
+            "/issues/{id}/fixed-in",
+            post(handlers::issues::set_fixed_in),
+        )
+        .route(
             "/issues/{id}/reports/{report_id}/unlink",
             post(handlers::issues::unlink_report),
         )

@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     application::{SCREENSHOT_PLACEHOLDER, embed_screenshot, screenshot_attachment},
-    domain::{GithubLinkState, IssueId, IssueReportAction, IssueSearch, IssueState, ReportId},
+    domain::{
+        GithubLinkState, IssueId, IssueReportAction, IssueSearch, IssueState, ReleaseVersion,
+        ReportId,
+    },
     error::{AppError, Result},
     infrastructure::database::{IssueRecord, IssueSummary, ReportDetails},
 };
@@ -58,8 +61,15 @@ pub struct IssueTemplate {
     description_html: String,
     reports: Vec<ReportRow>,
     potential_matches: Vec<ReportRow>,
+    /// How many reports saving the release that fixed the issue just linked to it.
+    linked_reports: Option<usize>,
     events: Vec<HistoryEvent>,
     github_field_warning: bool,
+}
+
+#[derive(Deserialize)]
+pub struct IssueQuery {
+    linked: Option<usize>,
 }
 
 /// Images that were uploaded to GitHub are shown through this service, which fetches them from GitHub: the storage
@@ -369,6 +379,7 @@ pub async fn show(
     State(state): State<AdminState>,
     Extension(session): Extension<Session>,
     Path(issue_id): Path<IssueId>,
+    Query(query): Query<IssueQuery>,
 ) -> Result<TemplateResponse<IssueTemplate>> {
     let issue_state = state
         .database
@@ -423,8 +434,49 @@ pub async fn show(
         description_html,
         reports,
         potential_matches,
+        linked_reports: query.linked,
         events,
         github_field_warning,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct FixedInForm {
+    csrf: String,
+    fixed_in_version: String,
+}
+
+pub async fn set_fixed_in(
+    State(state): State<AdminState>,
+    Extension(session): Extension<Session>,
+    Path(issue_id): Path<IssueId>,
+    Form(form): Form<FixedInForm>,
+) -> Result<Redirect> {
+    session.verify_csrf(&form.csrf)?;
+    let text = form.fixed_in_version.trim();
+    let fixed_in = if text.is_empty() {
+        None
+    } else {
+        Some(ReleaseVersion::parse(text).ok_or(AppError::InvalidRequest(
+            "Enter a release such as 2026.48.1",
+        ))?)
+    };
+
+    let linked = state
+        .database
+        .set_issue_fixed_in_version(issue_id, fixed_in, session.github_id)
+        .await?;
+
+    tracing::info!(
+        event = "issue.update_fixed_in",
+        %issue_id,
+        to = fixed_in.map(|version| version.to_string()),
+        linked,
+        actor = session.login,
+    );
+    Ok(Redirect::to(&match fixed_in {
+        Some(_) => format!("/issues/{issue_id}?linked={linked}"),
+        None => format!("/issues/{issue_id}"),
     }))
 }
 

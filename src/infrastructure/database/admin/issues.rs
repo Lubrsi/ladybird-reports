@@ -3,7 +3,7 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use crate::{
     domain::{
         AuditAction, GithubSyncSource, IssueId, IssueReportAction, IssueSearch, IssueState,
-        ReportId, ReportState,
+        ReleaseVersion, ReportId, ReportState, STACK_SIGNATURE_VERSION,
     },
     error::{AppError, Result},
     infrastructure::{
@@ -362,6 +362,92 @@ impl AdminDatabase {
         }))
     }
 
+    /// Records the earliest release that ships the issue's fix, or forgets it. With a release, the crash reports in
+    /// triage that have the issue's stack signature and come from an older release are linked to the issue. Returns how
+    /// many were.
+    pub async fn set_issue_fixed_in_version(
+        &self,
+        issue_id: IssueId,
+        fixed_in: Option<ReleaseVersion>,
+        actor: i64,
+    ) -> Result<usize> {
+        let mut transaction = self.pool.begin().await?;
+        lock_issue_operations(&mut transaction).await?;
+
+        let previous: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT fixed_in_version FROM issues
+             WHERE id = $1 AND merged_into IS NULL AND state <> 'rejected'
+             FOR UPDATE",
+        )
+        .bind(issue_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let previous = previous.ok_or(AppError::NotFound("Issue not found"))?;
+
+        let fixed_in_text = fixed_in.map(|version| version.to_string());
+        if previous != fixed_in_text {
+            sqlx::query(
+                "UPDATE issues SET fixed_in_version = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(issue_id)
+            .bind(&fixed_in_text)
+            .execute(&mut *transaction)
+            .await?;
+            insert_audit_event(
+                &mut *transaction,
+                Some(actor),
+                AuditAction::IssueUpdateFixedIn,
+                Some(issue_id.0),
+                serde_json::json!({ "from": previous, "to": fixed_in_text }),
+            )
+            .await?;
+        }
+
+        let Some(fixed_in) = fixed_in else {
+            transaction.commit().await?;
+            return Ok(0);
+        };
+
+        let candidates: Vec<(ReportId, String)> = sqlx::query_as(
+            "SELECT reports.id, reports.client_version
+             FROM reports
+             WHERE reports.issue_id IS NULL
+                AND reports.state = 'triage'
+                AND reports.storage_state = 'ready'
+                AND EXISTS (
+                    SELECT 1
+                    FROM report_stack_signatures AS candidate
+                    JOIN report_stack_signatures AS linked_signature
+                        ON linked_signature.fingerprint = candidate.fingerprint
+                        AND linked_signature.algorithm_version = candidate.algorithm_version
+                    JOIN reports AS linked
+                        ON linked.id = linked_signature.report_id
+                    WHERE candidate.report_id = reports.id
+                        AND candidate.algorithm_version = $2
+                        AND candidate.fingerprint IS NOT NULL
+                        AND linked.issue_id = $1
+                        AND linked.kind = reports.kind
+                        AND linked.storage_state = 'ready'
+                )",
+        )
+        .bind(issue_id)
+        .bind(STACK_SIGNATURE_VERSION)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let older: Vec<ReportId> = candidates
+            .into_iter()
+            .filter(|(_, version)| {
+                ReleaseVersion::parse(version).is_some_and(|version| version < fixed_in)
+            })
+            .map(|(report_id, _)| report_id)
+            .collect();
+
+        self.link_reports(&mut transaction, &older, issue_id, actor)
+            .await?;
+        transaction.commit().await?;
+        Ok(older.len())
+    }
+
     pub async fn find_issue(&self, issue_id: IssueId) -> Result<Option<IssueRecord>> {
         sqlx::query_as(
             "SELECT
@@ -371,6 +457,7 @@ impl AdminDatabase {
                 state,
                 resolved_at,
                 merged_into,
+                fixed_in_version,
                 github_number,
                 github_repository,
                 github_issue_id,

@@ -36,6 +36,12 @@ A report that is linked to an issue is confirmed while the issue is open and res
 reopening an issue, on GitHub or here, moves its reports along, and the audit log records those changes without an
 actor. Resolved reports are not in the default list; `state:resolved` finds them.
 
+A resolved issue takes no reports automatically, unless its **Fixed in** box names the earliest Ladybird release with the
+fix, such as `2026.48.1`, after which every later release has it too. Saving a release links the crash reports in triage
+with the issue's signature that come from older releases, which resolves them. Later reports from older releases are
+linked as they arrive. Reports from the named release or later, which may be regressions, stay in triage. Reports from
+builds that aren't releases, such as `0.1.0`, are never linked this way. Clearing the box links nothing.
+
 Report actions can confirm a report, return an unlinked report to triage, or reject a report with a confirmation dialog.
 The dialog takes an optional reason of up to 500 characters, which the audit log records with the rejection and the
 report’s activity list shows in full. Rejected reports remain available through `state:rejected`; retention still

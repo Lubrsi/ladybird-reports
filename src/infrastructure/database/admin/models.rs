@@ -224,6 +224,7 @@ pub struct IssueRecord {
     pub description: String,
     pub resolved_at: Option<DateTime<Utc>>,
     pub merged_into: Option<IssueId>,
+    pub fixed_in_version: Option<String>,
     pub github_number: i64,
     pub github_repository: String,
     pub github_issue_id: Option<i64>,

@@ -11,9 +11,9 @@ use ladybird_reports::{
     domain::{
         AttachmentManifest, AttachmentMediaType, AuditAction, DiagnosticField, FieldKind,
         FieldValue, GithubLinkState, GithubSyncSource, IssueId, IssueReportAction, IssueSearch,
-        IssueState, ReportFix, ReportFixKind, ReportId, ReportKind, ReportManifest, ReportState,
-        ReportStateAction, STACK_SIGNATURE_VERSION, StorageState, SubmissionId, UploadId,
-        proof_is_valid, sha256_hex,
+        IssueState, ReleaseVersion, ReportFix, ReportFixKind, ReportId, ReportKind, ReportManifest,
+        ReportState, ReportStateAction, STACK_SIGNATURE_VERSION, StorageState, SubmissionId,
+        UploadId, proof_is_valid, sha256_hex,
     },
     infrastructure::{
         SecretCipher,
@@ -1938,6 +1938,8 @@ async fn generated_reporting_role_has_only_the_ingestion_surface() {
     assert!(later_queued);
     assert!(!duplicate_queued);
 
+    check_fixed_in_version_matching(&admin_pool, &admin_database).await;
+
     let rejected_group = admin_database
         .assign_report_to_github_issue(
             &github_issue(9999, "Reject this group"),
@@ -2715,10 +2717,145 @@ async fn count_denied_sign_ins(pool: &sqlx::PgPool) -> i64 {
         .expect("count denied sign-in events")
 }
 
+/// A crash report with the stack signature of a resolved issue that says which release fixed it is linked to the issue,
+/// and resolved, when it comes from an older release. From that release or later, it stays in triage as a possible
+/// regression.
+async fn check_fixed_in_version_matching(pool: &sqlx::PgPool, database: &AdminDatabase) {
+    let stack = "#0 fedcba9876543210 0x300 Web::HTML::HTMLMediaElement::fixed_in_release() at /WebContent\n#1 fedcba9876543210 0x400 Web::Page::fixed_in_caller() at /WebContent";
+    let issue_and_state = |report_id: ReportId| async move {
+        sqlx::query_as::<_, (Option<IssueId>, String)>(
+            "SELECT issue_id, state FROM reports WHERE id = $1",
+        )
+        .bind(report_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the issue and state of a report")
+    };
+    let triage = (None, "triage".to_owned());
+
+    let fixed_issue = IssueId::new();
+    sqlx::query(
+        "INSERT INTO issues (
+            id, title, github_number, github_url,
+            github_repository, github_state, state, resolved_at
+         ) VALUES (
+            $1, 'Fixed in a release', 60002,
+            'https://github.com/LadybirdBrowser/ladybird/issues/60002',
+            'LadybirdBrowser/ladybird', 'closed', 'resolved', now()
+         )",
+    )
+    .bind(fixed_issue)
+    .execute(pool)
+    .await
+    .expect("create a resolved issue");
+    let resolved = (Some(fixed_issue), "resolved".to_owned());
+
+    // The issue's first report gives it its signature.
+    let first = insert_stack_report_from(pool, stack, 30, "2026.47.7").await;
+    database
+        .index_report_stack_traces(first)
+        .await
+        .expect("index the issue's first report");
+    database
+        .assign_report_to_issue(first, fixed_issue, 999)
+        .await
+        .expect("link the issue's first report");
+
+    // A resolved issue that doesn't say which release fixed it takes no reports.
+    let waiting_older = insert_stack_report_from(pool, stack, 20, "2026.47.7").await;
+    let waiting_newer = insert_stack_report_from(pool, stack, 20, "2026.48.2").await;
+    for report in [waiting_older, waiting_newer] {
+        database
+            .index_report_stack_traces(report)
+            .await
+            .expect("index a report before the fix release is known");
+        assert_eq!(issue_and_state(report).await, triage);
+    }
+
+    // Saving the release links the reports in triage from older releases, and only those.
+    let fixed_in = ReleaseVersion::parse("2026.48.1").unwrap();
+    assert_eq!(
+        database
+            .set_issue_fixed_in_version(fixed_issue, Some(fixed_in), 999)
+            .await
+            .expect("save the release that fixed the issue"),
+        1
+    );
+    assert_eq!(issue_and_state(waiting_older).await, resolved);
+    assert_eq!(issue_and_state(waiting_newer).await, triage);
+    let saved: serde_json::Value =
+        sqlx::query_scalar("SELECT details FROM audit_events WHERE action = $1 AND entity_id = $2")
+            .bind(AuditAction::IssueUpdateFixedIn.as_str())
+            .bind(fixed_issue.0)
+            .fetch_one(pool)
+            .await
+            .expect("read the audit event of saving the release");
+    assert_eq!(saved["to"], "2026.48.1");
+
+    // Reports that arrive afterwards are linked as they are indexed, unless they come from the release with the fix or a
+    // later one, or from a build that isn't a release.
+    let older = insert_stack_report_from(pool, stack, 0, "2026.47.8").await;
+    let regression = insert_stack_report_from(pool, stack, 0, "2026.48.1").await;
+    let source_build = insert_stack_report_from(pool, stack, 0, "0.1.0").await;
+    for report in [older, regression, source_build] {
+        database
+            .index_report_stack_traces(report)
+            .await
+            .expect("index a report after the fix release is known");
+    }
+    assert_eq!(issue_and_state(older).await, resolved);
+    assert_eq!(issue_and_state(regression).await, triage);
+    assert_eq!(issue_and_state(source_build).await, triage);
+    let linked: serde_json::Value =
+        sqlx::query_scalar("SELECT details FROM audit_events WHERE action = $1 AND entity_id = $2")
+            .bind(AuditAction::ReportUpdateIssue.as_str())
+            .bind(older.0)
+            .fetch_one(pool)
+            .await
+            .expect("read the audit event of linking a report from an older release");
+    assert_eq!(linked["source"], "stack_signature");
+    assert_eq!(linked["fixed_in"], "2026.48.1");
+    let alert_queued: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM discord_report_notifications WHERE report_id = $1)",
+    )
+    .bind(older)
+    .fetch_one(pool)
+    .await
+    .expect("check the alert of a linked report");
+    assert!(!alert_queued);
+
+    // Forgetting the release links nothing.
+    assert_eq!(
+        database
+            .set_issue_fixed_in_version(fixed_issue, None, 999)
+            .await
+            .expect("forget the release that fixed the issue"),
+        0
+    );
+    assert_eq!(
+        database
+            .find_issue(fixed_issue)
+            .await
+            .expect("read the issue")
+            .expect("the issue exists")
+            .fixed_in_version,
+        None
+    );
+}
+
 async fn insert_stack_report_for_matching(
     pool: &sqlx::PgPool,
     stack: &str,
     minutes_ago: i32,
+) -> ReportId {
+    insert_stack_report_from(pool, stack, minutes_ago, "matching-test").await
+}
+
+async fn insert_stack_report_from(
+    pool: &sqlx::PgPool,
+    stack: &str,
+    minutes_ago: i32,
+    client_version: &str,
 ) -> ReportId {
     let report_id = ReportId::new();
     // One transaction, so the announcement that a report is ready is delivered only once its stack is there to be
@@ -2729,7 +2866,7 @@ async fn insert_stack_report_for_matching(
             id, submission_id, manifest_digest, kind, client_version,
             build, storage_state, staging_id, created_at
          ) VALUES (
-            $1, $2, repeat('d', 64), 'crash', 'matching-test',
+            $1, $2, repeat('d', 64), 'crash', $5,
             'release', 'ready', $3, now() - make_interval(mins => $4)
          )",
     )
@@ -2737,6 +2874,7 @@ async fn insert_stack_report_for_matching(
     .bind(SubmissionId::new())
     .bind(UploadId::new())
     .bind(minutes_ago)
+    .bind(client_version)
     .execute(&mut *transaction)
     .await
     .expect("insert matching test report");

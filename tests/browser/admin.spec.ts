@@ -979,7 +979,7 @@ test.describe("authenticated management UI", () => {
     await expect(reports).toHaveCount(50);
     const initialUrl = page.url();
     await page.getByRole("button", { name: "Show more…" }).click();
-    await expect(reports).toHaveCount(58);
+    await expect(reports).toHaveCount(60);
     expect(page.url()).toBe(initialUrl);
     await expect(page.getByRole("button", { name: "Show more…" })).toHaveCount(0);
   });
@@ -1773,6 +1773,23 @@ test.describe("authenticated management UI", () => {
 
     await page.goto(reportPath!);
     await expect(page.locator(".badge-resolved")).toHaveText("Resolved");
+  });
+
+  test("links a resolved issue's older reports once it says which release fixed it", async ({ page }) => {
+    await page.goto("/issues?q=state%3Aresolved");
+    await page.getByRole("link", { name: "Fixed in a nightly" }).click();
+
+    // Two reports in triage share the issue's signature: one from 2026.47.7, and one from 2026.48.2.
+    const fixedIn = page.getByRole("region", { name: "Fixed in" });
+    await fixedIn.getByLabel("Earliest release with the fix").fill("2026.48.1");
+    await fixedIn.getByRole("button", { name: "Save" }).click();
+
+    await expect(page.locator(".notice-content[role=status]"))
+      .toHaveText("Linked 1 report from releases before the fix.");
+    await expect(fixedIn.getByLabel("Earliest release with the fix")).toHaveValue("2026.48.1");
+    const assigned = page.getByRole("region", { name: "Assigned reports" });
+    await expect(assigned.getByText("FixedOS · arm64 · 2026.47.7")).toBeVisible();
+    await expect(assigned.getByText("FixedOS · arm64 · 2026.48.2")).toHaveCount(0);
   });
 
   test("applies an action to every selected report at once", async ({ page }) => {
